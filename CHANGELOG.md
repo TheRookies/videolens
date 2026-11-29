@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.2
+
+**Important fix: upgrade if you run VideoLens over stdio, especially on Windows.**
+
+### Fixed
+- `watch_video`, `ocr_frames`, `transcribe_video`, `find_in_video(frames=True)` and `doctor` could hang or silently drop frames inside a real MCP client: ffmpeg and native libraries shared the server's request pipe (stdin). The pipe is now private and ffmpeg runs with `-nostdin`.
+- A slow call froze the whole server. Tools now run in worker threads with a hard time limit (`VIDEOLENS_TOOL_TIMEOUT`, default 600 s).
+- `sort="date"` still returned relevance order (the 0.2.0 fix did not work). It now reads upload dates of the top relevant results and sorts them.
+- Frame grabs retry once and report how many frames could not be fetched; stuck network reads abort.
+
+### Added
+- Tests that drive the server over real stdio, which is where these bugs were invisible to direct function calls.
+- `doctor` shows the VideoLens version and no longer loads the heavy optional libraries.
+
 ## 0.3.1
 
 - The PyPI distribution is named `videolens-mcp` (PyPI rejects `videolens`: `video-lens` already exists). The import package and the `videolens` command are unchanged; `videolens-mcp` is added as a command alias so `uvx videolens-mcp` works.

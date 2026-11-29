@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "videolens-mcp"
-version = "0.3.1"
+version = "0.3.2"
 description = "Give your AI eyes on video: YouTube-first MCP server for research, comments, transcripts, frames, OCR and local Whisper. No API key."
 readme = "README.md"
 license = { text = "MIT" }
@@ -20,6 +20,7 @@ classifiers = [
 ]
 dependencies = [
   "mcp>=1.0,<2",
+  "anyio>=4.5",
   "yt-dlp",
   "imageio-ffmpeg",
   "pillow",

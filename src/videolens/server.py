@@ -9,13 +9,17 @@ import concurrent.futures as cf
 import datetime as dt
 import functools
 import html
+import importlib.util
+import io
 import json
 import math
 import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -23,10 +27,13 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
+import anyio
 import imageio_ffmpeg
 import yt_dlp
 from mcp.server.fastmcp import FastMCP, Image
 from PIL import Image as PILImage
+
+from . import __version__
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
@@ -78,8 +85,14 @@ _FRIENDLY = (
 )
 
 
+def _tool_timeout() -> float:
+    return float(os.environ.get("VIDEOLENS_TOOL_TIMEOUT", "600"))
+
+
 def tool(fn):
-    """Register an MCP tool and turn raw yt-dlp/network failures into short, actionable messages."""
+    """Register an MCP tool. It runs in a worker thread (so a slow call never freezes the server),
+    has a hard time limit, and turns raw yt-dlp/network failures into short, actionable messages.
+    Returns the plain synchronous function for direct use and tests."""
     @functools.wraps(fn)
     def wrapper(*a, **k):
         try:
@@ -94,12 +107,25 @@ def tool(fn):
             if isinstance(ex, subprocess.TimeoutExpired):
                 raise RuntimeError("Timed out reading the video stream. Narrow start/end and retry.") from None
             raise RuntimeError(msg.replace("ERROR: ", "")[:300]) from None
-    return mcp.tool()(wrapper)
+
+    @functools.wraps(fn)
+    async def run(*a, **k):
+        limit = _tool_timeout()
+        try:
+            with anyio.fail_after(limit):
+                return await anyio.to_thread.run_sync(functools.partial(wrapper, *a, **k), abandon_on_cancel=True)
+        except TimeoutError:
+            raise RuntimeError(f"{fn.__name__} gave up after {limit:.0f}s. Narrow start/end, ask for fewer "
+                               "items, or raise VIDEOLENS_TOOL_TIMEOUT.") from None
+
+    mcp.tool()(run)
+    return wrapper
 
 
 # --------------------------------------------------------------------------- helpers
 def _ydl(**opts):
-    base = {"quiet": True, "no_warnings": True, "skip_download": True}
+    base = {"quiet": True, "no_warnings": True, "skip_download": True, "noprogress": True,
+            "socket_timeout": 20, "retries": 3, "extractor_retries": 2}
     base.update(opts)
     return yt_dlp.YoutubeDL(base)
 
@@ -324,8 +350,8 @@ def _stream(info: dict):
 
 
 def _ffmpeg_base(headers: str) -> list:
-    return [FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", PROTOCOLS,
-            "-headers", headers]
+    return [FFMPEG, "-nostdin", "-y", "-hide_banner", "-loglevel", "error", "-protocol_whitelist", PROTOCOLS,
+            "-rw_timeout", "20000000", "-headers", headers]  # 20 s without data aborts a stuck read
 
 
 def _grab(stream: str, headers: str, times, width: int, tmp: Path) -> list:
@@ -333,14 +359,17 @@ def _grab(stream: str, headers: str, times, width: int, tmp: Path) -> list:
     def one(item):
         k, t = item
         f = tmp / f"f{k}.jpg"
-        try:
-            subprocess.run(
-                _ffmpeg_base(headers) + ["-ss", f"{t:.2f}", "-i", stream, "-frames:v", "1",
-                                         "-vf", f"scale={width}:-2", "-q:v", "6", str(f)],
-                check=False, timeout=60)
-        except subprocess.TimeoutExpired:
-            return None
-        return (t, f) if f.exists() and f.stat().st_size > 0 else None
+        for _attempt in range(2):  # a single seek can fail transiently
+            try:
+                subprocess.run(
+                    _ffmpeg_base(headers) + ["-ss", f"{t:.2f}", "-i", stream, "-frames:v", "1",
+                                             "-vf", f"scale={width}:-2", "-q:v", "6", str(f)],
+                    stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=60)
+            except subprocess.TimeoutExpired:
+                continue
+            if f.exists() and f.stat().st_size > 0:
+                return (t, f)
+        return None
 
     with cf.ThreadPoolExecutor(max_workers=4) as ex:
         return [r for r in ex.map(one, enumerate(times)) if r]
@@ -367,7 +396,8 @@ def _frames_for(stream, headers, s, e, n, mode, width, tmp):
         return got, f"most distinct moments out of {m} sampled"
     step = (e - s) / n
     got = _grab(stream, headers, [s + step * (k + 0.5) for k in range(n)], width, tmp)
-    return got, f"even spacing, one every {step:.1f}s"
+    failed = f"; {n - len(got)} of {n} frames could not be fetched" if len(got) < n else ""
+    return got, f"even spacing, one every {step:.1f}s{failed}"
 
 
 # --------------------------------------------------------------------------- info tools
@@ -517,13 +547,34 @@ def find_in_video(
 
 # --------------------------------------------------------------------------- search & research
 def _search_entries(query: str, n: int, by_date: bool) -> list:
-    if by_date:  # yt-dlp has no date-sorted search key; use YouTube's own sort filter (sp=upload date)
-        target = "https://www.youtube.com/results?search_query=" + urllib.parse.quote(query) + "&sp=CAI%253D"
-    else:
-        target = f"ytsearch{n}:{query}"
-    with _ydl(extract_flat=True, playlistend=n) as y:
-        r = y.extract_info(target, download=False)
-    return [e for e in (r.get("entries") or []) if e and e.get("id")][:n]
+    """by_date: YouTube search offers no dependable upload-date ordering (and results carry no dates),
+    so take a wider pool of relevant results, read each upload date and sort newest first."""
+    want = min(max(n * 3, 15), 30) if by_date else n
+    with _ydl(extract_flat=True) as y:
+        r = y.extract_info(f"ytsearch{want}:{query}", download=False)
+    entries = [e for e in (r.get("entries") or []) if e and _is_video(e)]
+    if by_date:
+        with cf.ThreadPoolExecutor(max_workers=6) as ex:
+            for e, date in zip(entries, ex.map(_upload_date, entries)):
+                e["upload_date"] = date
+        entries = _newest_first(entries)
+    return entries[:n]
+
+
+def _upload_date(entry: dict) -> str | None:
+    try:
+        return _info(f"https://www.youtube.com/watch?v={entry['id']}").get("upload_date")
+    except Exception:
+        return None
+
+
+def _newest_first(entries: list) -> list:
+    return sorted(entries, key=lambda e: e.get("upload_date") or "", reverse=True)
+
+
+def _is_video(entry: dict) -> bool:
+    url = entry.get("url") or ""
+    return bool(entry.get("id")) and ("/watch?v=" in url or "/shorts/" in url)
 
 
 def _channel_url(url: str) -> str:
@@ -557,14 +608,17 @@ def youtube_search(
     min_minutes: float = 0,
     max_minutes: float = 0,
 ) -> str:
-    """Search YouTube. sort: 'relevance' or 'date' (newest first). Optional filters: min_views,
-    min_minutes, max_minutes (0 = off). Returns title, channel, duration, views, URL."""
+    """Search YouTube. sort: 'relevance' or 'date' (the newest among the most relevant ~15-30 results,
+    slower because each upload date is looked up). Optional filters: min_views, min_minutes,
+    max_minutes (0 = off). Returns title, channel, duration, views, upload date (date sort), URL."""
     filtered = bool(min_views or min_minutes or max_minutes)
     pool = _search_entries(query, min(n * 3, 50) if filtered else n, sort == "date")
     kept = [e for e in pool if _passes(e, min_views, min_minutes * 60, max_minutes * 60)][:n]
     out = [
         f"- {e.get('title')} | {e.get('channel')} | {_fmt_time(e.get('duration') or 0)} | "
-        f"{_num(e.get('view_count'))} views | {e.get('url')}" for e in kept
+        f"{_num(e.get('view_count'))} views | "
+        + (f"{e['upload_date']} | " if e.get("upload_date") else "")
+        + f"{e.get('url')}" for e in kept
     ]
     return "\n".join(out) or "no results"
 
@@ -630,7 +684,11 @@ def youtube_research(
         v = max(p["e"].get("view_count") or 1, 1)
         return math.log10(v) + 1.5 * (p["hits"] - 1) - 0.08 * p["best_rank"]
 
-    ranked = sorted(pool.values(), key=score, reverse=True)[: n_videos + 3]
+    if by_date:
+        ranked = sorted(pool.values(), key=lambda p: p["e"].get("upload_date") or "", reverse=True)
+    else:
+        ranked = sorted(pool.values(), key=score, reverse=True)
+    ranked = ranked[: n_videos + 3]
     with cf.ThreadPoolExecutor(max_workers=4) as ex:
         rows = list(ex.map(lambda p: _enrich(p["e"], lang, with_comments), ranked))
     chosen = []
@@ -784,13 +842,15 @@ def watch_video(
 
 
 _OCR = None
+_MODEL_LOCK = threading.Lock()  # tools run in threads: load each model only once
 
 
 def _ocr_engine():
     global _OCR
-    if _OCR is None:
-        from rapidocr_onnxruntime import RapidOCR
-        _OCR = RapidOCR()
+    with _MODEL_LOCK:
+        if _OCR is None:
+            from rapidocr_onnxruntime import RapidOCR
+            _OCR = RapidOCR()
     return _OCR
 
 
@@ -870,12 +930,13 @@ def transcribe_video(
         subprocess.run(
             _ffmpeg_base(headers) + ["-ss", f"{s:.2f}", "-i", stream, "-t", f"{e - s:.2f}",
                                      "-vn", "-ac", "1", "-ar", "16000", str(wav)],
-            check=False, timeout=600)
+            stdin=subprocess.DEVNULL, capture_output=True, check=False, timeout=480)
         if not wav.exists() or wav.stat().st_size < 1000:
             return "Could not extract audio."
-        if model not in _WHISPER:
-            from faster_whisper import WhisperModel
-            _WHISPER[model] = WhisperModel(model, device="cpu", compute_type="int8")
+        with _MODEL_LOCK:
+            if model not in _WHISPER:
+                from faster_whisper import WhisperModel
+                _WHISPER[model] = WhisperModel(model, device="cpu", compute_type="int8")
         # decode the 16 kHz mono wav ourselves: faster-whisper's own decoder breaks on newer PyAV
         import wave
 
@@ -898,18 +959,16 @@ def transcribe_video(
 def doctor() -> str:
     """Self-check: versions, which optional features are installed, and whether YouTube is reachable.
     Run this first if any tool misbehaves."""
-    def has(mod):
-        try:
-            __import__(mod)
-            return "installed"
-        except Exception:
-            return "missing (pip install 'extras')"
+    def has(mod):  # look it up without importing: loading these libraries is slow
+        found = importlib.util.find_spec(mod) is not None
+        return "installed" if found else "missing (pip install \"videolens-mcp[all]\")"
     lines = [
+        f"videolens {__version__}",
         f"yt-dlp {yt_dlp.version.__version__}  (YouTube changes often; pip install -U yt-dlp if tools fail)",
         f"ffmpeg: {'ok' if Path(FFMPEG).exists() else 'MISSING'} ({Path(FFMPEG).name})",
         f"whisper (transcribe_video): {has('faster_whisper')}",
         f"ocr (ocr_frames): {has('rapidocr_onnxruntime')}",
-        f"extra allowed hosts: {sorted(_extra_hosts()) or 'none (YouTube only)'}",
+        f"extra allowed hosts: {sorted(_extra_hosts()) or 'none (YouTube, TED, archive.org)'}",
     ]
     try:
         t = time.time()
@@ -920,7 +979,24 @@ def doctor() -> str:
     return "\n".join(lines)
 
 
+def _isolate_stdin() -> None:
+    """Keep the MCP request pipe private. Over stdio, child processes (ffmpeg) and native libraries
+    that touch the process's stdin would otherwise share the pipe we are reading from: on Windows that
+    deadlocks them (frames, OCR, Whisper and doctor hung), and a child could swallow protocol bytes.
+    We read the protocol from a private duplicate and point the real stdin at the null device."""
+    private = os.dup(0)  # not inherited by child processes
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0)
+    os.close(null)
+    if os.name == "nt":
+        import ctypes
+        import msvcrt
+        ctypes.windll.kernel32.SetStdHandle(-10, ctypes.c_void_p(msvcrt.get_osfhandle(0)))  # STD_INPUT_HANDLE
+    sys.stdin = io.TextIOWrapper(os.fdopen(private, "rb"), encoding="utf-8")
+
+
 def main() -> None:
+    _isolate_stdin()
     mcp.run()
 
 
