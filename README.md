@@ -11,6 +11,10 @@
   <img alt="No API key" src="https://img.shields.io/badge/API%20key-not%20needed-brightgreen.svg">
 </p>
 
+<p align="center">
+  <a href="https://glama.ai/mcp/servers/TheRookies/videolens"><img alt="TheRookies/videolens MCP server" src="https://glama.ai/mcp/servers/TheRookies/videolens/badges/score.svg"></a>
+</p>
+
 **Your AI can read your docs. Now it can watch the video.**
 
 VideoLens is an [MCP](https://modelcontextprotocol.io) server that lets Claude Code, Claude Desktop, Cursor or any MCP client *research* video: search and rank videos, read comments, pull transcripts, look at frames, read the text on screen, and even transcribe videos that have no captions. **YouTube-first** (full feature set), with verified support for TED and the Internet Archive. No Google API key, no quota, no account.
